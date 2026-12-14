@@ -34,11 +34,17 @@ jobs:
             -I/tmp/lwjgl3/modules/lwjgl/nanovg/src/main/c"
 
           mkdir -p /tmp/nvg_build /tmp/nvg_obj
+          LIBNVG_C=$(find /tmp/lwjgl3/modules/lwjgl/nanovg/src -name "org_lwjgl_nanovg_LibNanoVG.c" | head -n 1)
+          if [ -z "$LIBNVG_C" ]; then
+            echo "HATA: org_lwjgl_nanovg_LibNanoVG.c bulunamadi!"
+            exit 1
+          fi
+          $CC $CFLAGS -c "$LIBNVG_C" -o /tmp/nvg_obj/LibNanoVG.o
           for f in NanoVG NanoVGGL2 NanoVGGL3 NanoVGGLES2 NanoVGGLES3 NanoSVG; do
             $CC $CFLAGS -c /tmp/lwjgl3/modules/lwjgl/nanovg/src/generated/c/org_lwjgl_nanovg_${f}.c -o /tmp/nvg_obj/${f}.o
           done
           $CC -shared /tmp/nvg_obj/*.o -lm -llog -ldl -o /tmp/nvg_build/liblwjgl_nanovg.so
-          file /tmp/nvg_build/liblwjgl_nanovg.so
+          $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm -D /tmp/nvg_build/liblwjgl_nanovg.so | grep -E "org_lwjgl_malloc|setupMalloc"
 
       - name: Compile MobileCompat and Patch JAR
         run: |
