@@ -1,0 +1,351 @@
+name: Build Mobile JAR
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Clone LWJGL 3.3.3
+        run: git clone --depth 1 --branch 3.3.3 https://github.com/LWJGL/lwjgl3.git /tmp/lwjgl3
+
+      - name: Build Android Bionic liblwjgl_nanovg.so
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+          mkdir -p /tmp/nvg_build
+          $CC -shared -fPIC -O2 -w -fvisibility=default \
+            -DLWJGL_LINUX -DLWJGL_ARM64 \
+            -DNANOVG_GL2_IMPLEMENTATION -DNANOVG_GL3_IMPLEMENTATION \
+            -DNANOVG_GLES2_IMPLEMENTATION -DNANOVG_GLES3_IMPLEMENTATION \
+            -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
+            -I/tmp/lwjgl3/modules/lwjgl/core/src/main/c \
+            -I/tmp/lwjgl3/modules/lwjgl/core/src/main/c/linux \
+            -I/tmp/lwjgl3/modules/lwjgl/nanovg/src/main/c \
+            /tmp/lwjgl3/modules/lwjgl/nanovg/src/generated/c/org_lwjgl_nanovg_NanoVG.c \
+            /tmp/lwjgl3/modules/lwjgl/nanovg/src/generated/c/org_lwjgl_nanovg_NanoVGGL2.c \
+            /tmp/lwjgl3/modules/lwjgl/nanovg/src/generated/c/org_lwjgl_nanovg_NanoVGGL3.c \
+            /tmp/lwjgl3/modules/lwjgl/nanovg/src/generated/c/org_lwjgl_nanovg_NanoVGGLES2.c \
+            /tmp/lwjgl3/modules/lwjgl/nanovg/src/generated/c/org_lwjgl_nanovg_NanoVGGLES3.c \
+            /tmp/lwjgl3/modules/lwjgl/nanovg/src/generated/c/org_lwjgl_nanovg_NanoSVG.c \
+            -lm -llog -ldl -o /tmp/nvg_build/liblwjgl_nanovg.so
+
+      - name: Compile MobileCompat and Patch JAR
+        run: |
+          INPUT_JAR=$(ls input/*.jar *.jar 2>/dev/null | head -n 1)
+          if [ -z "$INPUT_JAR" ]; then echo "JAR bulunamadi!"; exit 1; fi
+
+          mkdir -p /tmp/src/com/drdonut/render/nanovg /tmp/mc_classes /tmp/mc_libs dist
+          cat << 'JAVAEOF' > /tmp/src/com/drdonut/render/nanovg/MobileCompat.java
+          package com.drdonut.render.nanovg;
+
+          import java.io.*;
+          import java.nio.ByteBuffer;
+          import org.lwjgl.nanovg.*;
+          import org.lwjgl.opengl.*;
+
+          public class MobileCompat {
+              public static int backend = 0;
+              private static boolean nativeConfigured = false;
+
+              public static boolean isAndroid() {
+                  if (System.getenv("POJAV_NATIVEDIR") != null
+                          || System.getenv("FCL_NATIVEDIR") != null
+                          || System.getenv("ZALITH_NATIVEDIR") != null
+                          || System.getenv("ZALITH_VERSION_CODE") != null
+                          || System.getenv("MOJO_NATIVEDIR") != null) return true;
+                  if (System.getProperty("os.version", "").contains("Android")) return true;
+                  return new File("/system/bin/app_process").exists()
+                          || new File("/system/bin/app_process64").exists();
+              }
+
+              public static void configureNativePath() {
+                  if (nativeConfigured) return;
+                  nativeConfigured = true;
+                  if (!isAndroid()) return;
+                  try {
+                      String tmpDir = System.getProperty("java.io.tmpdir");
+                      if (tmpDir != null && !tmpDir.isEmpty()) {
+                          File outFile = new File(tmpDir, "liblwjgl_nanovg.so");
+                          try (InputStream in = MobileCompat.class.getResourceAsStream("/linux/arm64/org/lwjgl/nanovg/liblwjgl_nanovg.so")) {
+                              if (in != null) {
+                                  try (FileOutputStream out = new FileOutputStream(outFile)) {
+                                      byte[] buf = new byte[8192];
+                                      int n;
+                                      while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                                  }
+                                  outFile.setExecutable(true);
+                                  System.setProperty("org.lwjgl.nanovg.libname", outFile.getAbsolutePath());
+                                  System.load(outFile.getAbsolutePath());
+                                  return;
+                              }
+                          }
+                      }
+                  } catch (Throwable ignored) {}
+                  String existing = System.getProperty("org.lwjgl.librarypath");
+                  if (existing == null || existing.isEmpty()) {
+                      for (String env : new String[]{"POJAV_NATIVEDIR", "FCL_NATIVEDIR", "ZALITH_NATIVEDIR", "MOJO_NATIVEDIR"}) {
+                          String val = System.getenv(env);
+                          if (val != null && !val.isEmpty()) {
+                              System.setProperty("org.lwjgl.librarypath", val);
+                              break;
+                          }
+                      }
+                  }
+              }
+
+              public static boolean isGles() {
+                  try {
+                      String ver = GL11C.glGetString(0x1F02);
+                      return ver != null && ver.contains("OpenGL ES");
+                  } catch (Throwable t) { return false; }
+              }
+
+              public static boolean hasOpenGL32() {
+                  try { return GL.getCapabilities().OpenGL32; } catch (Throwable t) { return false; }
+              }
+
+              private static long tryBackend(int b, int flags) {
+                  try {
+                      return switch (b) {
+                          case 0 -> NanoVGGL3.nvgCreate(flags);
+                          case 1 -> NanoVGGL2.nvgCreate(flags);
+                          case 2 -> NanoVGGLES3.nvgCreate(flags);
+                          default -> NanoVGGLES2.nvgCreate(flags);
+                      };
+                  } catch (Throwable t) { return 0L; }
+              }
+
+              public static long createNvgContext(int flags) {
+                  configureNativePath();
+                  int[] order = isGles() ? new int[]{2, 3, 1, 0} : (hasOpenGL32() ? new int[]{0, 1, 2, 3} : new int[]{1, 0, 2, 3});
+                  for (int pass = 0; pass < 2; pass++) {
+                      int f = (pass == 0) ? flags : 0;
+                      for (int b : order) {
+                          long ctx = tryBackend(b, f);
+                          if (ctx != 0L) { backend = b; return ctx; }
+                      }
+                  }
+                  return 0L;
+              }
+
+              public static int nvglCreateImageFromHandle(long ctx, int tex, int w, int h, int flags) {
+                  return switch (backend) {
+                      case 1 -> NanoVGGL2.nvglCreateImageFromHandle(ctx, tex, w, h, flags);
+                      case 2 -> NanoVGGLES3.nvglCreateImageFromHandle(ctx, tex, w, h, flags);
+                      case 3 -> NanoVGGLES2.nvglCreateImageFromHandle(ctx, tex, w, h, flags);
+                      default -> NanoVGGL3.nvglCreateImageFromHandle(ctx, tex, w, h, flags);
+                  };
+              }
+
+              public static int nvglImageHandle(long ctx, int image) {
+                  return switch (backend) {
+                      case 1 -> NanoVGGL2.nvglImageHandle(ctx, image);
+                      case 2 -> NanoVGGLES3.nvglImageHandle(ctx, image);
+                      case 3 -> NanoVGGLES2.nvglImageHandle(ctx, image);
+                      default -> NanoVGGL3.nvglImageHandle(ctx, image);
+                  };
+              }
+
+              public static void safeBindSampler(int u, int s) { try { GL33C.glBindSampler(u, s); } catch (Throwable ignored) {} }
+              public static void safeBindBuffer(int t, int b) { try { GL33C.glBindBuffer(t, b); } catch (Throwable ignored) {} }
+              public static void safePixelStorei(int p, int v) { try { GL33C.glPixelStorei(p, v); } catch (Throwable ignored) {} }
+              public static void safeBindVertexArray(int a) { try { GL33C.glBindVertexArray(a); } catch (Throwable ignored) {} }
+              public static void safeBindBufferBase(int t, int i, int b) { try { GL33C.glBindBufferBase(t, i, b); } catch (Throwable ignored) {} }
+              public static int safeGetInteger(int p) { try { return GL33C.glGetInteger(p); } catch (Throwable t) { return 0; } }
+              public static int safeGetIntegeri(int t, int i) { try { return GL33C.glGetIntegeri(t, i); } catch (Throwable t) { return 0; } }
+              public static void safeBindFragDataLocation(int p, int c, CharSequence n) {
+                  if (!isGles()) { try { GL33C.glBindFragDataLocation(p, c, n); } catch (Throwable ignored) {} }
+              }
+              public static double safeGetDouble(int p) {
+                  try { return GL33C.glGetDouble(p); }
+                  catch (Throwable t) { float[] f = new float[1]; GL33C.glGetFloatv(p, f); return (double) f[0]; }
+              }
+              public static void safeClearDepth(double d) {
+                  try { GL33C.glClearDepth(d); }
+                  catch (Throwable t) { try { GL41C.glClearDepthf((float) d); } catch (Throwable ignored) {} }
+              }
+              public static void safeShaderSource(int s, CharSequence src) {
+                  if (isGles() && src != null) src = src.toString().replace("#version 150", "#version 300 es\nprecision highp float;");
+                  GL33C.glShaderSource(s, src);
+              }
+              public static void safeGetTexImage(int t, int l, int fmt, int tp, ByteBuffer px) {
+                  try { GL33C.glGetTexImage(t, l, fmt, tp, px); } catch (Throwable ignored) {}
+              }
+          }
+          JAVAEOF
+
+          unzip -p "$INPUT_JAR" META-INF/jars/lwjgl-nanovg-3.3.3.jar > /tmp/mc_libs/lwjgl-nanovg.jar
+          curl -sL -o /tmp/mc_libs/lwjgl.jar https://repo1.maven.org/maven2/org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3.jar
+          curl -sL -o /tmp/mc_libs/lwjgl-opengl.jar https://repo1.maven.org/maven2/org/lwjgl/lwjgl-opengl/3.3.3/lwjgl-opengl-3.3.3.jar
+          javac --release 21 -cp "/tmp/mc_libs/lwjgl.jar:/tmp/mc_libs/lwjgl-opengl.jar:/tmp/mc_libs/lwjgl-nanovg.jar" -d /tmp/mc_classes /tmp/src/com/drdonut/render/nanovg/MobileCompat.java
+
+          cat << 'PYEOF' > /tmp/patch_jar.py
+          import hashlib, struct, sys, tempfile, zipfile
+          from pathlib import Path
+
+          OPCODES_LEN = {
+              0x00:1,0x01:1,0x02:1,0x03:1,0x04:1,0x05:1,0x06:1,0x07:1,0x08:1,0x09:1,0x0a:1,0x0b:1,0x0c:1,0x0d:1,0x0e:1,0x0f:1,
+              0x10:2,0x11:3,0x12:2,0x13:3,0x14:3,0x15:2,0x16:2,0x17:2,0x18:2,0x19:2,0x1a:1,0x1b:1,0x1c:1,0x1d:1,0x1e:1,0x1f:1,
+              0x20:1,0x21:1,0x22:1,0x23:1,0x24:1,0x25:1,0x26:1,0x27:1,0x28:1,0x29:1,0x2a:1,0x2b:1,0x2c:1,0x2d:1,0x2e:1,0x2f:1,
+              0x30:1,0x31:1,0x32:1,0x33:1,0x34:1,0x35:1,0x36:2,0x37:2,0x38:2,0x39:2,0x3a:2,0x3b:1,0x3c:1,0x3d:1,0x3e:1,0x3f:1,
+              0x40:1,0x41:1,0x42:1,0x43:1,0x44:1,0x45:1,0x46:1,0x47:1,0x48:1,0x49:1,0x4a:1,0x4b:1,0x4c:1,0x4d:1,0x4e:1,0x4f:1,
+              0x50:1,0x51:1,0x52:1,0x53:1,0x54:1,0x55:1,0x56:1,0x57:1,0x58:1,0x59:1,0x5a:1,0x5b:1,0x5c:1,0x5d:1,0x5e:1,0x5f:1,
+              0x60:1,0x61:1,0x62:1,0x63:1,0x64:1,0x65:1,0x66:1,0x67:1,0x68:1,0x69:1,0x6a:1,0x6b:1,0x6c:1,0x6d:1,0x6e:1,0x6f:1,
+              0x70:1,0x71:1,0x72:1,0x73:1,0x74:1,0x75:1,0x76:1,0x77:1,0x78:1,0x79:1,0x7a:1,0x7b:1,0x7c:1,0x7d:1,0x7e:1,0x7f:1,
+              0x80:1,0x81:1,0x82:1,0x83:1,0x84:3,0x85:1,0x86:1,0x87:1,0x88:1,0x89:1,0x8a:1,0x8b:1,0x8c:1,0x8d:1,0x8e:1,0x8f:1,
+              0x90:1,0x91:1,0x92:1,0x93:1,0x94:1,0x95:1,0x96:1,0x97:1,0x98:1,0x99:3,0x9a:3,0x9b:3,0x9c:3,0x9d:3,0x9e:3,0x9f:3,
+              0xa0:3,0xa1:3,0xa2:3,0xa3:3,0xa4:3,0xa5:3,0xa6:3,0xa7:3,0xa8:3,0xa9:2,0xac:1,0xad:1,0xae:1,0xaf:1,0xb0:1,0xb1:1,
+              0xb2:3,0xb3:3,0xb4:3,0xb5:3,0xb6:3,0xb7:3,0xb8:3,0xb9:5,0xba:5,0xbb:3,0xbc:2,0xbd:3,0xbe:1,0xbf:1,0xc0:3,0xc1:3,
+              0xc2:1,0xc3:1,0xc5:4,0xc6:3,0xc7:3,0xc8:5,0xc9:5,
+          }
+
+          def patch_class(data, reps):
+              pos = 8
+              cp_count = struct.unpack_from(">H", data, pos)[0]; pos += 2
+              cp = [None] * cp_count
+              i = 1
+              while i < cp_count:
+                  tag = data[pos]; pos += 1
+                  if tag == 1:
+                      l = struct.unpack_from(">H", data, pos)[0]
+                      cp[i] = ("Utf8", data[pos+2:pos+2+l].decode("utf-8", errors="replace"))
+                      pos += 2 + l
+                  elif tag in (3,4): cp[i] = (tag,); pos += 4
+                  elif tag in (5,6): cp[i] = (tag,); pos += 8; i += 1
+                  elif tag in (7,8,16,19,20): cp[i] = (tag, struct.unpack_from(">H", data, pos)[0]); pos += 2
+                  elif tag in (9,10,11,12,17,18): cp[i] = (tag, struct.unpack_from(">H", data, pos)[0], struct.unpack_from(">H", data, pos+2)[0]); pos += 4
+                  elif tag == 15: cp[i] = (tag,); pos += 3
+                  i += 1
+              cp_end = pos
+              def u8(idx): return cp[idx][1] if cp[idx] and cp[idx][0] == "Utf8" else ""
+              old_spec = {}
+              for idx in range(1, cp_count):
+                  e = cp[idx]
+                  if e and e[0] == 10:
+                      key = f"{u8(cp[e[1]][1])}.{u8(cp[e[2]][1])}:{u8(cp[e[2]][2])}"
+                      if key in reps: old_spec[idx] = reps[key]
+              if not old_spec: return data
+              extra_cp = bytearray(); next_idx = cp_count; au, ac, an = {}, {}, {}
+              def add_u8(s):
+                  nonlocal next_idx
+                  if s in au: return au[s]
+                  b = s.encode("utf-8"); extra_cp.extend(struct.pack(">BH", 1, len(b)) + b)
+                  au[s] = next_idx; next_idx += 1; return au[s]
+              def add_c(s):
+                  nonlocal next_idx
+                  if s in ac: return ac[s]
+                  u = add_u8(s); extra_cp.extend(struct.pack(">BH", 7, u))
+                  ac[s] = next_idx; next_idx += 1; return ac[s]
+              def add_nt(n, d):
+                  nonlocal next_idx
+                  if (n, d) in an: return an[(n, d)]
+                  ni, di = add_u8(n), add_u8(d); extra_cp.extend(struct.pack(">BHH", 12, ni, di))
+                  an[(n, d)] = next_idx; next_idx += 1; return an[(n, d)]
+              old_to_new = {}
+              for oi, (nc, nn, nd) in old_spec.items():
+                  ci, nt = add_c(nc), add_nt(nn, nd); extra_cp.extend(struct.pack(">BHH", 10, ci, nt))
+                  old_to_new[oi] = next_idx; next_idx += 1
+              rest = bytearray(data[cp_end:]); rpos = 6
+              rpos += 2 + 2 * struct.unpack_from(">H", rest, rpos)[0]
+              fc = struct.unpack_from(">H", rest, rpos)[0]; rpos += 2
+              for _ in range(fc):
+                  fa = struct.unpack_from(">H", rest, rpos+6)[0]; rpos += 8
+                  for _ in range(fa): rpos += 6 + struct.unpack_from(">I", rest, rpos+2)[0]
+              mc = struct.unpack_from(">H", rest, rpos)[0]; rpos += 2
+              for _ in range(mc):
+                  ma = struct.unpack_from(">H", rest, rpos+6)[0]; rpos += 8
+                  for _ in range(ma):
+                      ani, al = struct.unpack_from(">HI", rest, rpos)
+                      if u8(ani) == "Code":
+                          cl = struct.unpack_from(">I", rest, rpos+10)[0]; cs = rpos + 14; pc = 0
+                          while pc < cl:
+                              op = rest[cs + pc]
+                              if op == 0xB8:
+                                  mr = struct.unpack_from(">H", rest, cs + pc + 1)[0]
+                                  if mr in old_to_new: struct.pack_into(">H", rest, cs + pc + 1, old_to_new[mr])
+                              if op in OPCODES_LEN: pc += OPCODES_LEN[op]
+                              elif op == 0xAA: pc += 1 + (4 - ((pc+1)%4))%4; l,h = struct.unpack_from(">ii", rest, cs+pc+4); pc += 12 + 4*(h-l+1)
+                              elif op == 0xAB: pc += 1 + (4 - ((pc+1)%4))%4; np = struct.unpack_from(">i", rest, cs+pc+4)[0]; pc += 8 + 8*np
+                              elif op == 0xC4: pc += 6 if rest[cs+pc+1] == 0x84 else 4
+                      rpos += 6 + al
+              return data[:8] + struct.pack(">H", next_idx) + data[10:cp_end] + bytes(extra_cp) + bytes(rest)
+
+          MC = "com/drdonut/render/nanovg/MobileCompat"
+          PATCHES = {
+              "com/drdonut/render/nanovg/NVGRenderer.class": {"org/lwjgl/nanovg/NanoVGGL3.nvgCreate:(I)J": (MC,"createNvgContext","(I)J")},
+              "com/drdonut/gui/panel/DepthTexture.class": {"org/lwjgl/nanovg/NanoVGGL3.nvglCreateImageFromHandle:(JIIII)I": (MC,"nvglCreateImageFromHandle","(JIIII)I")},
+              "com/drdonut/gui/panel/Logo67Renderer.class": {
+                  "org/lwjgl/nanovg/NanoVGGL3.nvglCreateImageFromHandle:(JIIII)I": (MC,"nvglCreateImageFromHandle","(JIIII)I"),
+                  "org/lwjgl/opengl/GL33C.glBindFragDataLocation:(IILjava/lang/CharSequence;)V": (MC,"safeBindFragDataLocation","(IILjava/lang/CharSequence;)V"),
+                  "org/lwjgl/opengl/GL33C.glGetDouble:(I)D": (MC,"safeGetDouble","(I)D"),
+                  "org/lwjgl/opengl/GL33C.glClearDepth:(D)V": (MC,"safeClearDepth","(D)V"),
+                  "org/lwjgl/opengl/GL33C.glShaderSource:(ILjava/lang/CharSequence;)V": (MC,"safeShaderSource","(ILjava/lang/CharSequence;)V"),
+              },
+              "com/drdonut/render/MotionBlurRenderer.class": {"org/lwjgl/nanovg/NanoVGGL3.nvglCreateImageFromHandle:(JIIII)I": (MC,"nvglCreateImageFromHandle","(JIIII)I")},
+              "com/drdonut/render/ScreenCapture.class": {"org/lwjgl/nanovg/NanoVGGL3.nvglCreateImageFromHandle:(JIIII)I": (MC,"nvglCreateImageFromHandle","(JIIII)I")},
+              "com/drdonut/render/nanovg/NVGImages.class": {"org/lwjgl/nanovg/NanoVGGL3.nvglCreateImageFromHandle:(JIIII)I": (MC,"nvglCreateImageFromHandle","(JIIII)I")},
+              "com/drdonut/profile/ProfileSkinTexture.class": {
+                  "org/lwjgl/nanovg/NanoVGGL3.nvglImageHandle:(JI)I": (MC,"nvglImageHandle","(JI)I"),
+                  "org/lwjgl/opengl/GL33C.glGetTexImage:(IIIILjava/nio/ByteBuffer;)V": (MC,"safeGetTexImage","(IIIILjava/nio/ByteBuffer;)V"),
+              },
+              "com/drdonut/gametest/ProfileSkinGameTest.class": {
+                  "org/lwjgl/nanovg/NanoVGGL3.nvglImageHandle:(JI)I": (MC,"nvglImageHandle","(JI)I"),
+                  "org/lwjgl/opengl/GL33C.glGetTexImage:(IIIILjava/nio/ByteBuffer;)V": (MC,"safeGetTexImage","(IIIILjava/nio/ByteBuffer;)V"),
+              },
+              "com/drdonut/gametest/GlintGameTest.class": {"org/lwjgl/opengl/GL33C.glGetTexImage:(IIIILjava/nio/ByteBuffer;)V": (MC,"safeGetTexImage","(IIIILjava/nio/ByteBuffer;)V")},
+              "com/drdonut/render/OverlayRenderer.class": {"org/lwjgl/opengl/GL33C.glBindSampler:(II)V": (MC,"safeBindSampler","(II)V")},
+              "com/drdonut/render/nanovg/GlStateSnapshot.class": {
+                  "org/lwjgl/opengl/GL33C.glGetInteger:(I)I": (MC,"safeGetInteger","(I)I"),
+                  "org/lwjgl/opengl/GL33C.glGetIntegeri:(II)I": (MC,"safeGetIntegeri","(II)I"),
+                  "org/lwjgl/opengl/GL33C.glBindSampler:(II)V": (MC,"safeBindSampler","(II)V"),
+                  "org/lwjgl/opengl/GL33C.glBindVertexArray:(I)V": (MC,"safeBindVertexArray","(I)V"),
+                  "org/lwjgl/opengl/GL33C.glBindBufferBase:(III)V": (MC,"safeBindBufferBase","(III)V"),
+                  "org/lwjgl/opengl/GL33C.glBindBuffer:(II)V": (MC,"safeBindBuffer","(II)V"),
+                  "org/lwjgl/opengl/GL33C.glPixelStorei:(II)V": (MC,"safePixelStorei","(II)V"),
+              },
+          }
+
+          in_jar, so_path, compat_cls, out_jar = map(Path, sys.argv[1:5])
+          with tempfile.TemporaryDirectory() as td:
+              ext = Path(td)
+              with zipfile.ZipFile(in_jar) as zf: zf.extractall(ext)
+              nj = ext / "META-INF/jars/lwjgl-nanovg-3.3.3-natives-linux-arm64.jar"
+              so_b = so_path.read_bytes(); sha1 = hashlib.sha1(so_b).hexdigest().encode()
+              tmp = nj.with_suffix(".tmp")
+              with zipfile.ZipFile(nj) as zi, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zo:
+                  for it in zi.infolist():
+                      if it.filename == "linux/arm64/org/lwjgl/nanovg/liblwjgl_nanovg.so": zo.writestr(it, so_b)
+                      elif it.filename == "META-INF/linux/arm64/org/lwjgl/nanovg/liblwjgl_nanovg.so.sha1": zo.writestr(it, sha1)
+                      else: zo.writestr(it, zi.read(it.filename))
+              tmp.replace(nj)
+              (ext / "com/drdonut/render/nanovg/MobileCompat.class").write_bytes(compat_cls.read_bytes())
+              for rel, reps in PATCHES.items():
+                  p = ext / rel
+                  if p.exists(): p.write_bytes(patch_class(p.read_bytes(), reps))
+              with zipfile.ZipFile(out_jar, "w", zipfile.ZIP_DEFLATED) as zf:
+                  for fp in sorted(ext.rglob("*")):
+                      if fp.is_file():
+                          arc = fp.relative_to(ext).as_posix()
+                          zf.write(fp, arc, compress_type=(zipfile.ZIP_STORED if arc.startswith("META-INF/jars/") and arc.endswith(".jar") else zipfile.ZIP_DEFLATED))
+          PYEOF
+
+          python3 /tmp/patch_jar.py "$INPUT_JAR" /tmp/nvg_build/liblwjgl_nanovg.so /tmp/mc_classes/com/drdonut/render/nanovg/MobileCompat.class dist/sixsevenclient-2.0.0-mobile.jar
+
+      - name: Upload mobile JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: sixsevenclient-2.0.0-mobile
+          path: dist/sixsevenclient-2.0.0-mobile.jar
