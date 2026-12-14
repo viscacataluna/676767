@@ -35,10 +35,6 @@ jobs:
 
           mkdir -p /tmp/nvg_build /tmp/nvg_obj
           LIBNVG_C=$(find /tmp/lwjgl3/modules/lwjgl/nanovg/src -name "org_lwjgl_nanovg_LibNanoVG.c" | head -n 1)
-          if [ -z "$LIBNVG_C" ]; then
-            echo "HATA: org_lwjgl_nanovg_LibNanoVG.c bulunamadi!"
-            exit 1
-          fi
           $CC $CFLAGS -c "$LIBNVG_C" -o /tmp/nvg_obj/LibNanoVG.o
           for f in NanoVG NanoVGGL2 NanoVGGL3 NanoVGGLES2 NanoVGGLES3 NanoSVG; do
             $CC $CFLAGS -c /tmp/lwjgl3/modules/lwjgl/nanovg/src/generated/c/org_lwjgl_nanovg_${f}.c -o /tmp/nvg_obj/${f}.o
@@ -50,14 +46,21 @@ jobs:
         run: |
           INPUT_JAR=$(find . -maxdepth 2 -name "*.jar" | head -n 1)
           if [ -z "$INPUT_JAR" ]; then
-            echo "HATA: Repoda .jar dosyasi bulunamadi! Orijinal sixsevenclient jar dosyasini repoya yukle."
+            echo "HATA: Repoda .jar dosyasi bulunamadi!"
             exit 1
           fi
 
           mkdir -p /tmp/mc_src/com/drdonut/render/nanovg /tmp/mc_classes /tmp/mc_libs dist
           unzip -p "$INPUT_JAR" META-INF/jars/lwjgl-nanovg-3.3.3.jar > /tmp/mc_libs/lwjgl-nanovg.jar
-          curl -sL -o /tmp/mc_libs/lwjgl.jar https://repo1.maven.org/maven2/org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3.jar
-          curl -sL -o /tmp/mc_libs/lwjgl-opengl.jar https://repo1.maven.org/maven2/org/lwjgl/lwjgl-opengl/3.3.3/lwjgl-opengl-3.3.3.jar
+
+          dl_jar() {
+            local out="$1" path="$2"
+            curl -fL --retry 5 -A "Mozilla/5.0" -o "$out" "https://repo1.maven.org/maven2/$path" || \
+            curl -fL --retry 5 -A "Mozilla/5.0" -o "$out" "https://repo.maven.apache.org/maven2/$path" || \
+            curl -fL --retry 5 -A "Mozilla/5.0" -o "$out" "https://libraries.minecraft.net/$path"
+          }
+          dl_jar /tmp/mc_libs/lwjgl.jar "org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3.jar"
+          dl_jar /tmp/mc_libs/lwjgl-opengl.jar "org/lwjgl/lwjgl-opengl/3.3.3/lwjgl-opengl-3.3.3.jar"
 
           cat << 'EOF' > /tmp/mc_src/com/drdonut/render/nanovg/MobileCompat.java
           package com.drdonut.render.nanovg;
